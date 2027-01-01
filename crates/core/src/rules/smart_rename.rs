@@ -102,7 +102,7 @@ where
 ///   `payload`). This is for consistency; neither order reads better.
 pub struct SmartRename {
     unresolved_mark: Mark,
-    pending_value_position_names: HashMap<BindingId, String>,
+    pending_value_position_names: PendingNames,
     extracted_function_names: SharedExtractedFunctionNames,
     receiver_scope: ReceiverScope,
     this_aliases: ThisAliases,
@@ -112,7 +112,7 @@ impl SmartRename {
     pub fn new(unresolved_mark: Mark) -> Self {
         Self {
             unresolved_mark,
-            pending_value_position_names: HashMap::default(),
+            pending_value_position_names: PendingNames::default(),
             extracted_function_names: Rc::new(RefCell::new(HashMap::default())),
             receiver_scope: ReceiverScope::default(),
             this_aliases: ThisAliases::default(),
@@ -135,7 +135,7 @@ impl VisitMut for SmartRename {
         }
         let previous_pending_names = std::mem::replace(
             &mut self.pending_value_position_names,
-            collect_value_position_rename_map_module(module),
+            PendingNames::collect(module, &self.extracted_function_names.borrow()),
         );
         let previous_this_aliases =
             std::mem::replace(&mut self.this_aliases, ThisAliases::collect(module));
@@ -224,7 +224,7 @@ impl VisitMut for SmartRename {
 /// (e.g. UnIife2 exposing new React hook patterns).
 pub struct SmartRenameSecondPass {
     unresolved_mark: Mark,
-    pending_value_position_names: HashMap<BindingId, String>,
+    pending_value_position_names: PendingNames,
     extracted_function_names: SharedExtractedFunctionNames,
     receiver_scope: ReceiverScope,
     this_aliases: ThisAliases,
@@ -241,7 +241,7 @@ impl SmartRenameSecondPass {
     ) -> Self {
         Self {
             unresolved_mark,
-            pending_value_position_names: HashMap::default(),
+            pending_value_position_names: PendingNames::default(),
             extracted_function_names,
             receiver_scope: ReceiverScope::default(),
             this_aliases: ThisAliases::default(),
@@ -258,7 +258,7 @@ impl VisitMut for SmartRenameSecondPass {
         }
         let previous_pending_names = std::mem::replace(
             &mut self.pending_value_position_names,
-            collect_value_position_rename_map_module(module),
+            PendingNames::collect(module, &self.extracted_function_names.borrow()),
         );
         let previous_this_aliases =
             std::mem::replace(&mut self.this_aliases, ThisAliases::collect(module));
@@ -320,7 +320,7 @@ const MAX_SYNTHETIC_NAME_ATTEMPTS: usize = 10_000;
 fn react_rename_module_with(
     module: &mut Module,
     all_names: &mut HashSet<Atom>,
-    pending_value_position_names: &HashMap<BindingId, String>,
+    pending_value_position_names: &PendingNames,
     exported_bindings: &HashSet<BindingId>,
 ) {
     let mut renames = collect_react_renames_from_module_items(
@@ -339,10 +339,7 @@ fn react_rename_module_with(
     rename_bindings_in_module(module, &renames);
 }
 
-fn react_rename_function_body(
-    func: &mut Function,
-    pending_value_position_names: &HashMap<BindingId, String>,
-) {
+fn react_rename_function_body(func: &mut Function, pending_value_position_names: &PendingNames) {
     let Some(body) = &mut func.body else { return };
     if !has_react_candidates_in_stmts(&body.stmts) {
         return;
@@ -357,10 +354,7 @@ fn react_rename_function_body(
     rename_bindings(&mut body.stmts, &renames);
 }
 
-fn react_rename_arrow_body(
-    arrow: &mut ArrowExpr,
-    pending_value_position_names: &HashMap<BindingId, String>,
-) {
+fn react_rename_arrow_body(arrow: &mut ArrowExpr, pending_value_position_names: &PendingNames) {
     let ArrowFunctionBody::FunctionBody(body) = arrow.body.as_mut() else {
         return;
     };
@@ -407,7 +401,7 @@ fn has_react_candidates_in_stmts(stmts: &[Stmt]) -> bool {
 fn collect_react_renames_from_module_items(
     body: &[ModuleItem],
     all_names: &HashSet<Atom>,
-    pending_value_position_names: &HashMap<BindingId, String>,
+    pending_value_position_names: &PendingNames,
 ) -> Vec<BindingRename> {
     let mut renames = Vec::new();
     let mut used_names = all_names.clone();
@@ -429,7 +423,7 @@ fn collect_react_renames_from_module_items(
 fn collect_react_renames_from_stmts(
     stmts: &[Stmt],
     all_names: &HashSet<Atom>,
-    pending_value_position_names: &HashMap<BindingId, String>,
+    pending_value_position_names: &PendingNames,
 ) -> Vec<BindingRename> {
     let mut renames = Vec::new();
     let mut used_names = all_names.clone();
@@ -453,7 +447,7 @@ fn collect_react_var_decl_renames(
     var_decl: &VarDecl,
     renames: &mut Vec<BindingRename>,
     used_names: &mut HashSet<Atom>,
-    pending_value_position_names: &HashMap<BindingId, String>,
+    pending_value_position_names: &PendingNames,
 ) {
     for decl in &var_decl.decls {
         match &decl.name {
@@ -507,7 +501,7 @@ fn collect_array_pat_react_renames(
     hook_name: &str,
     renames: &mut Vec<BindingRename>,
     used_names: &mut HashSet<Atom>,
-    pending_value_position_names: &HashMap<BindingId, String>,
+    pending_value_position_names: &PendingNames,
 ) {
     match hook_name {
         "useState" => {
@@ -2439,11 +2433,69 @@ fn value_position_rename_module(module: &mut Module) -> HashSet<BindingId> {
         .collect()
 }
 
-fn collect_value_position_rename_map_module(module: &Module) -> HashMap<BindingId, String> {
-    collect_value_position_renames_module(module)
-        .into_iter()
-        .map(|rename| (rename.old, rename.new.to_string()))
-        .collect()
+/// The value-position names bindings will get after the React pass, which
+/// names a `useState` setter after its state's final name. Collecting them
+/// walks the module several times, so a module without the word `useState`
+/// skips it.
+#[derive(Default)]
+struct PendingNames {
+    names: HashMap<BindingId, String>,
+    collected: bool,
+}
+
+impl PendingNames {
+    fn collect(module: &Module, extracted_function_names: &HashMap<BindingId, Atom>) -> Self {
+        // A rename can give a function the name only from a word of the
+        // module or an extracted function's name.
+        if extracted_function_names.is_empty() && !mentions_use_state(module) {
+            return Self::default();
+        }
+        Self {
+            names: collect_value_position_renames_module(module)
+                .into_iter()
+                .map(|rename| (rename.old, rename.new.to_string()))
+                .collect(),
+            collected: true,
+        }
+    }
+
+    fn get(&self, id: &BindingId) -> Option<&String> {
+        debug_assert!(self.collected, "a `useState` call in a module without it");
+        self.names.get(id)
+    }
+}
+
+/// Whether an identifier, a property name or a string of `module` is
+/// `useState`.
+fn mentions_use_state(module: &Module) -> bool {
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+    }
+
+    impl Visit for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !self.found {
+                stmt.visit_children_with(self);
+            }
+        }
+
+        fn visit_ident(&mut self, ident: &Ident) {
+            self.found |= ident.sym.as_ref() == "useState";
+        }
+
+        fn visit_ident_name(&mut self, name: &swc_core::ecma::ast::IdentName) {
+            self.found |= name.sym.as_ref() == "useState";
+        }
+
+        fn visit_str(&mut self, string: &swc_core::ecma::ast::Str) {
+            self.found |= string.value.as_str() == Some("useState");
+        }
+    }
+
+    let mut finder = Finder::default();
+    module.visit_with(&mut finder);
+    finder.found
 }
 
 fn collect_value_position_renames_module(module: &Module) -> Vec<BindingRename> {
@@ -5853,6 +5905,22 @@ pub(super) fn lower_camel_type_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn use_state_is_found_wherever_a_rename_can_take_the_name_from() {
+        for (source, expected) in [
+            ("const [a, b] = useState(0);", true),
+            ("const [a, b] = r.useState(0);", true),
+            ("const { useState: u } = r;", true),
+            ("const { 'useState': u } = r;", true),
+            ("import { useState as u } from 'react';", true),
+            ("const [a, b] = useReducer(f, 0); g('useStates');", false),
+        ] {
+            let module =
+                crate::unpacker::parse_es_module(source, "input.js", Default::default()).unwrap();
+            assert_eq!(mentions_use_state(&module), expected, "{source}");
+        }
+    }
 
     #[test]
     fn find_non_conflicting_name_uses_next_available_suffix() {

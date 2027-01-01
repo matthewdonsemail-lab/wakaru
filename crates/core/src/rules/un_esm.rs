@@ -322,6 +322,36 @@ impl SourceEntry {
 
 impl VisitMut for UnEsm {
     fn visit_mut_module(&mut self, module: &mut swc_core::ecma::ast::Module) {
+        if !is_plain_script(module, self.unresolved_mark) {
+            self.visit_any_module(module);
+            return;
+        }
+        // Nothing below finds anything to convert in a plain script.
+        #[cfg(debug_assertions)]
+        let converted = {
+            let mut copy = module.clone();
+            self.visit_any_module(&mut copy);
+            assert!(
+                self.import_tags.is_empty(),
+                "a plain script gained an import"
+            );
+            copy
+        };
+        self.import_tags = ImportTags::default();
+        self.lowered_esbuild_namespace = false;
+        if self.level < RewriteLevel::Standard && !strict_mode::has_strict_only_syntax(module) {
+            self.finish(module);
+        }
+        #[cfg(debug_assertions)]
+        assert!(
+            converted == *module,
+            "`UnEsm` changed a module `is_plain_script` holds for"
+        );
+    }
+}
+
+impl UnEsm {
+    fn visit_any_module(&mut self, module: &mut Module) {
         // The declarators other conversions (interop helpers, getter
         // helpers) turn into imports directly, without the classification
         // below.
@@ -655,6 +685,13 @@ fn names_commonjs_variable(module: &Module, unresolved_mark: Mark) -> bool {
     };
     module.visit_with(&mut finder);
     finder.found
+}
+
+/// Whether `module` has no import or export declaration and names none of
+/// `require`, `exports` and `module` as a free variable. No conversion makes
+/// it an ES module: each one starts from one of those.
+pub(crate) fn is_plain_script(module: &Module, unresolved_mark: Mark) -> bool {
+    !has_module_decl(module) && !names_commonjs_variable(module, unresolved_mark)
 }
 
 fn has_module_decl(module: &Module) -> bool {
@@ -8034,6 +8071,43 @@ fn rename_export_kind(kind: &mut CjsExportKind, renames: &[BindingRename]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module with no import, export, or free `require`, `exports` or
+    /// `module` has nothing to convert. A local of one of those names, such
+    /// as a wrapper's parameter, is no evidence of CommonJS.
+    #[test]
+    fn plain_scripts_are_told_from_modules() {
+        let run = |source: &str| {
+            swc_core::common::GLOBALS.set(&Default::default(), || {
+                let mut module =
+                    crate::unpacker::parse_es_module(source, "input.js", Default::default())
+                        .unwrap();
+                let unresolved_mark = Mark::new();
+                module.visit_mut_with(&mut swc_core::ecma::transforms::base::resolver(
+                    unresolved_mark,
+                    Mark::new(),
+                    false,
+                ));
+                is_plain_script(&module, unresolved_mark)
+            })
+        };
+        for source in [
+            "(function () { window.a = 1; })();",
+            "(function (module, exports, require) { exports.a = require(1); })({}, {}, f);",
+            "window.module = 1; o.exports = { require: 2 };",
+        ] {
+            assert!(run(source), "{source}");
+        }
+        for source in [
+            "import './a';",
+            "var a = 1; export { a };",
+            "(function (e) { e.a = 1; })(exports);",
+            "function late() { return require('./a'); }",
+            "if (typeof module === 'object') f();",
+        ] {
+            assert!(!run(source), "{source}");
+        }
+    }
 
     /// Unpack's plan tells consumers that a module stays CommonJS when
     /// [`keeps_whole_value_commonjs`] holds; `UnEsm` must then leave it

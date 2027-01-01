@@ -122,6 +122,12 @@ after the range, the late recovery can still turn those assignments into
 export declarations (wild-observed), and its consumers' imports follow the
 export names.
 
+A plain script, with no import or export declaration and no free `require`,
+`exports` or `module` (`is_plain_script`), needs no prediction at all: every
+conversion to ESM starts from one of those, so its facts are read on the
+barrier AST, and `UnEsm` leaves it as it is. Debug builds still run the
+prediction and the conversion and assert the same result.
+
 The two clones of an unsettled module run in parallel: the recovery for the
 helper facts on another worker, the rule range on the current one. For a
 module with no imports at the barrier, Phase 1b also keeps the AST the rule
