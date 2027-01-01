@@ -1363,12 +1363,30 @@ pub(super) fn unpack_multi_module_with_plan(
                 add_proven_helper_exports(&mut facts, esbuild_object_helpers.clone());
                 (facts, ranged)
             };
+            // A plain script gains no import or export in any rule, so its
+            // facts are those of the module as it is. Phase 2 runs the rule
+            // range on it, with no run of the prediction to adopt.
+            let script_facts = crate::rules::is_plain_script(&module, unresolved_mark).then(|| {
+                let mut facts = collect_module_facts_with_mark(&module, unresolved_mark);
+                facts.exports_nothing = exports_nothing(&module, &facts, unresolved_mark);
+                add_proven_helper_exports(&mut facts, esbuild_object_helpers.clone());
+                #[cfg(debug_assertions)]
+                assert_eq!(
+                    facts,
+                    predict(&mut module.clone(), false).0,
+                    "{filename}: the late recovery changes the facts of a plain script"
+                );
+                facts
+            });
             let (mut facts, prepared) = if can_reuse_phase1_ast {
                 let keep_ranged = !module
                     .body
                     .iter()
                     .any(|item| matches!(item, ModuleItem::ModuleDecl(ModuleDecl::Import(_))));
-                let (mut facts, ranged) = predict(&mut module.clone(), keep_ranged);
+                let (mut facts, ranged) = match script_facts {
+                    Some(facts) => (facts, None),
+                    None => predict(&mut module.clone(), keep_ranged),
+                };
                 // Class recovery runs on this pre-late AST. Probing the
                 // late-renamed clone misses IIFEs Phase 2 still converts.
                 facts.import_call_edges = crate::rules::collect_import_call_edges(
@@ -1385,7 +1403,10 @@ pub(super) fn unpack_multi_module_with_plan(
                     unresolved_mark,
                     options.level,
                 );
-                let (mut facts, _) = predict(&mut module, false);
+                let mut facts = match script_facts {
+                    Some(facts) => facts,
+                    None => predict(&mut module, false).0,
+                };
                 facts.import_call_edges = import_call_edges;
                 (facts, None)
             };
