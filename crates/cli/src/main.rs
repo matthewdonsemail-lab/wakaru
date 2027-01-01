@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rayon::prelude::*;
-use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::prelude::*;
 #[cfg(test)]
 use wakaru_core::{decompile, normalize, NormalizeOptions};
@@ -21,6 +21,7 @@ mod color;
 mod discovery;
 mod formatter;
 mod json_output;
+mod live_trace;
 mod output;
 mod rsc;
 mod vue;
@@ -169,6 +170,18 @@ struct Cli {
     /// Include per-rule spans in --profile output.
     #[arg(long, requires = "profile")]
     profile_rules: bool,
+
+    /// Print to stderr what runs now, once a second, and the slowest files at the end.
+    #[arg(long)]
+    trace_live: bool,
+
+    /// Send an OpenTelemetry trace to a viewer (OTLP over HTTP), for example http://localhost:4318.
+    #[arg(long, value_name = "URL")]
+    trace_otlp: Option<String>,
+
+    /// Include per-rule spans in --trace-live and --trace-otlp.
+    #[arg(long)]
+    trace_rules: bool,
 
     /// Overwrite existing output files or non-empty output directories.
     #[arg(long, global = true)]
@@ -504,7 +517,7 @@ fn spawn_work_thread(stack_size: usize) -> Option<std::thread::JoinHandle<Result
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let _profile_guard = init_profile(cli.profile.as_deref(), cli.profile_rules)?;
+    let _trace_outputs = init_tracing(&cli)?;
 
     match cli.command.clone() {
         Some(Command::Extract(args)) => run_extract(args, cli.force),
@@ -1873,7 +1886,7 @@ fn run_public_unpack_with_input_map(
     let mut job_inputs = 0usize;
 
     {
-        let span = tracing::info_span!("cli_unpack_intake");
+        let span = tracing::info_span!("cli_unpack_intake", count = paths.len());
         let _enter = span.enter();
         // Pieces of several containers need distinct names; one input keeps the short layout.
         let prefix_gtm_pieces = paths.len() > 1;
@@ -1943,6 +1956,8 @@ fn run_public_unpack_with_input_map(
                         pushed_inputs += 1;
                         continue;
                     };
+                    let span = input_span(&source);
+                    let _enter = span.enter();
                     let receipt =
                         match job.push_with_unmatched(source, wakaru::UnmatchedInput::Process) {
                             Ok(receipt) => receipt,
@@ -2089,8 +2104,19 @@ fn push_explicit_source(
     let Some(source) = set_aside_gtm_container(source, prefix_pieces, gtm) else {
         return Ok(false);
     };
+    let span = input_span(&source);
+    let _enter = span.enter();
     job.push(source)?;
     Ok(true)
+}
+
+/// The span of reading and splitting one input.
+fn input_span(source: &wakaru::Source) -> tracing::Span {
+    tracing::info_span!(
+        "cli_push_input",
+        file = source.filename(),
+        bytes = source.code().len()
+    )
 }
 
 /// Sets a Google Tag Manager container aside for [`decompile_gtm_scripts`] and returns `None`;
@@ -3004,30 +3030,56 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn init_profile(
-    path: Option<&Path>,
-    include_rule_spans: bool,
-) -> Result<Option<tracing_chrome::FlushGuard>> {
-    let Some(path) = path else {
+/// Keeps the requested trace outputs open until the run ends.
+struct TraceOutputs {
+    _profile: Option<tracing_chrome::FlushGuard>,
+    _trace: Option<live_trace::TraceGuard>,
+}
+
+fn init_tracing(cli: &Cli) -> Result<Option<TraceOutputs>> {
+    let level = |rules: bool| {
+        if rules {
+            LevelFilter::DEBUG
+        } else {
+            LevelFilter::INFO
+        }
+    };
+    let (chrome_layer, profile) = match &cli.profile {
+        Some(path) => {
+            let file = create_user_named_file(path).context("failed to create profile file")?;
+            let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
+                .writer(file)
+                .include_args(true)
+                .build();
+            let layer = layer.with_filter(level(cli.profile_rules));
+            (Some(layer), Some(guard))
+        }
+        None => (None, None),
+    };
+    let (otel_layer, trace) = match live_trace::start(cli.trace_live, cli.trace_otlp.as_deref())? {
+        Some((tracer, guard)) => {
+            // Only the engine's own spans: the sender traces itself too.
+            let own = Targets::new().with_target("wakaru", level(cli.trace_rules));
+            let layer = tracing_opentelemetry::layer()
+                .with_tracer(tracer)
+                .with_filter(own);
+            (Some(layer), Some(guard))
+        }
+        None => (None, None),
+    };
+    if profile.is_none() && trace.is_none() {
         return Ok(None);
-    };
-    let file = create_user_named_file(path).context("failed to create profile file")?;
-
-    let (chrome_layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
-        .writer(file)
-        .include_args(true)
-        .build();
-    let level = if include_rule_spans {
-        LevelFilter::DEBUG
-    } else {
-        LevelFilter::INFO
-    };
+    }
     tracing_subscriber::registry()
-        .with(chrome_layer.with_filter(level))
+        .with(chrome_layer)
+        .with(otel_layer)
         .try_init()
-        .context("failed to initialize profiling subscriber")?;
+        .context("failed to initialize the tracing subscriber")?;
 
-    Ok(Some(guard))
+    Ok(Some(TraceOutputs {
+        _profile: profile,
+        _trace: trace,
+    }))
 }
 
 #[cfg(test)]

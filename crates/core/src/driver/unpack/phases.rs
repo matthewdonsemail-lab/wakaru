@@ -152,6 +152,17 @@ fn restore_lifted_function_boundary(module: &mut Module, enabled: bool) -> Bound
     BoundaryRestoration::Restored
 }
 
+/// The span of one phase's work on one module. Workers start without a
+/// current span, so the phase is named as the parent.
+fn module_span(phase: &tracing::Span, module: &crate::unpacker::UnpackedModule) -> tracing::Span {
+    tracing::info_span!(
+        parent: phase,
+        "module",
+        file = %module.filename,
+        bytes = module.code.len()
+    )
+}
+
 fn detector_failure_warning(filename: &str, failure: DetectedModuleFailure) -> UnpackWarning {
     match failure {
         DetectedModuleFailure::WebpackRuntimeParameterReuse { parameter } => UnpackWarning::new(
@@ -1406,12 +1417,15 @@ pub(super) fn unpack_multi_module_with_plan(
     };
 
     let phase1a: Vec<Phase1a> = {
-        let span = tracing::info_span!("phase1a_rules_before_un_esm");
+        let span = tracing::info_span!("phase1a_rules_before_un_esm", count = modules.len());
         let _enter = span.enter();
         par_map_largest_first(
             modules.iter_mut().collect(),
             |module: &&mut PreparedUnpackModule| module.module.code.len(),
-            prepare_module,
+            |module| {
+                let _enter = module_span(&span, &module.module).entered();
+                prepare_module(module)
+            },
         )
     };
 
@@ -1438,7 +1452,7 @@ pub(super) fn unpack_multi_module_with_plan(
     };
 
     let phase1: Vec<Phase1Module> = {
-        let span = tracing::info_span!("phase1b_collect_facts");
+        let span = tracing::info_span!("phase1b_collect_facts", count = phase1a.len());
         let _enter = span.enter();
         par_map_largest_first(
             phase1a,
@@ -1448,7 +1462,16 @@ pub(super) fn unpack_multi_module_with_plan(
             },
             |module| match module {
                 Phase1a::Done(done) => *done,
-                Phase1a::Pending(pending) => finish_facts(pending, &interface_plan),
+                Phase1a::Pending(pending) => {
+                    let _enter = tracing::info_span!(
+                        parent: &span,
+                        "module",
+                        file = %pending.filename,
+                        bytes = pending.size
+                    )
+                    .entered();
+                    finish_facts(pending, &interface_plan)
+                }
             },
         )
     };
@@ -2044,7 +2067,7 @@ pub(super) fn unpack_multi_module_with_plan(
     };
 
     let triples: Vec<_> = {
-        let span = tracing::info_span!("phase2_decompile_modules");
+        let span = tracing::info_span!("phase2_decompile_modules", count = phase2_inputs.len());
         let _enter = span.enter();
         par_map_largest_first(
             phase2_inputs,
@@ -2053,7 +2076,10 @@ pub(super) fn unpack_multi_module_with_plan(
                 Option<Phase1PreparedModule>,
                 Vec<UnpackWarning>,
             )| unpacked.module.code.len(),
-            decompile_module,
+            |input| {
+                let _enter = module_span(&span, &input.0.module).entered();
+                decompile_module(input)
+            },
         )
     };
 

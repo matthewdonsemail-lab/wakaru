@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# Copies of published crates, used through [patch.crates-io] below.
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -57,3 +59,10 @@ opt-level = 2
 lto = false
 codegen-units = 256
 incremental = true
+
+# See vendor/README.md.
+[patch.crates-io]
+opentelemetry = { path = "vendor/opentelemetry" }
+opentelemetry_sdk = { path = "vendor/opentelemetry_sdk" }
+opentelemetry-otlp = { path = "vendor/opentelemetry-otlp" }
+tracing-opentelemetry = { path = "vendor/tracing-opentelemetry" }
