@@ -553,6 +553,22 @@ wakaru input.js --profile trace.json           # Chrome trace (open with chrome:
 wakaru input.js --profile trace.json --profile-rules  # include per-rule spans
 ```
 
+To see what a long unpack is doing while it runs:
+
+```bash
+wakaru bundle.js --unpack -o out --trace-live                # what runs now, on stderr
+wakaru bundle.js --unpack -o out --trace-live --trace-rules  # and which rule
+wakaru bundle.js --unpack -o out --trace-otlp http://localhost:4318  # to an OpenTelemetry viewer
+```
+
+`--trace-live` prints one line a second: the step, how many files are done, and the files that have
+run longest. At the end it lists the time of each step and the slowest files. Times are on the
+clock. A file's time covers all steps, and includes other files that its worker took up while it
+waited. `--trace-otlp` takes the base URL of any viewer that accepts OTLP over plain HTTP. If the
+viewer can't be reached or can't keep up, the run goes on, and it says at the end how many spans the
+viewer missed. The trace holds the names and sizes of the
+files, never their content.
+
 With `--diagnostics`, emitted declaration checks report `var` conflicts with
 `let`, `const`, classes, or imports, including `var` declarations hoisted through
 nested blocks. These are error-class `duplicate_declaration` warnings and make
